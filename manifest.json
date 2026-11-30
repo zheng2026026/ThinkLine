@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Think Line",
+  "version": "0.5.20",
+  "minimum_chrome_version": "116",
+  "description": "从选定的 ChatGPT 对话位置向下采集，并生成思考时间轴。",
+  "permissions": ["activeTab", "scripting", "sidePanel", "storage"],
+  "optional_host_permissions": ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
+  "action": { "default_title": "打开 Think Line" },
+  "side_panel": { "default_path": "panel.html" },
+  "background": { "service_worker": "worker.mjs", "type": "module" }
+}

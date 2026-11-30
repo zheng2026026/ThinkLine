@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Think Line</title>
+  <link rel="stylesheet" href="panel.css">
+  <script type="module" src="panel.mjs"></script>
+</head>
+<body>
+  <main class="panel">
+    <header class="header">
+      <h1 class="brand"><img src="icons/think-line.png" width="2061" height="501" alt="Think Line"></h1>
+      <div class="header-actions">
+        <button id="api-settings" class="pill icon-button" type="button" aria-controls="settings" aria-expanded="false" aria-label="API 设置">API</button>
+        <div class="export-control">
+          <button id="export" class="pill icon-button" type="button" aria-expanded="false" aria-controls="export-formats" aria-label="导出" disabled>
+            <img src="icons/export.svg" width="18" height="18" alt="">
+          </button>
+          <div id="export-formats" class="export-formats" aria-label="导出格式" hidden>
+            <button type="button" data-format="md">Markdown (.md)</button>
+            <button type="button" data-format="jpg">JPG (.jpg)</button>
+          </div>
+        </div>
+      </div>
+    </header>
+    <div class="update-row">
+      <button id="read" class="pill update-button" type="button">从当前位置更新思路</button>
+      <button id="clear" class="pill update-button" type="button" disabled>清空</button>
+      <button id="stop-capture" class="pill" type="button" hidden>停止采集</button>
+    </div>
+    <nav class="category-nav" id="category-nav" aria-label="语义分类" hidden></nav>
+    <div class="legend" id="legend" aria-label="标记说明" hidden>
+      <span><span class="light light-retained"></span>保留</span>
+      <span><span class="light light-discarded"></span>舍弃</span>
+    </div>
+    <div class="utilities">
+      <section id="settings" aria-label="API 设置" hidden>
+        <form id="configuration">
+          <label>Base URL <input id="base" type="url" required placeholder="https://api.example.com/v1" autocomplete="off"></label>
+          <label>Model ID <input id="model" type="text" required maxlength="200" autocomplete="off"></label>
+          <label>API Key <input id="key" type="password" maxlength="4096" autocomplete="off"></label>
+          <div class="form-actions">
+            <button class="pill" type="submit" value="save">保存</button>
+            <button class="pill" type="submit" value="test">测试连接</button>
+          </div>
+          <p id="settings-status" class="status" role="status"></p>
+        </form>
+      </section>
+    </div>
+    <p id="status" class="status" role="status">在 ChatGPT 中定位至想开始的位置，再点「从当前位置更新思路」。</p>
+    <button id="retry-analysis" class="pill" type="button" hidden>
+      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M13.3 6A5.6 5.6 0 1 0 13 10.5M13.3 2.8V6H10"/></svg>
+      <span>整理未完成，点击重新整理</span>
+    </button>
+    <ol id="timeline" class="timeline" aria-label="思路时间轴"></ol>
+    <p id="timeline-status" class="timeline-status" role="status"></p>
+    <button id="cancel-analysis" class="previous-version" type="button" hidden>取消整理</button>
+    <button id="previous-version" class="previous-version" type="button" hidden>查看上次完整结果</button>
+    <button id="complete-capture" class="pill" type="button" hidden>
+      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M13.3 6A5.6 5.6 0 1 0 13 10.5M13.3 2.8V6H10"/></svg>
+      <span>检测到可能遗漏 · 点击补全</span>
+    </button>
+  </main>
+</body>
+</html>
