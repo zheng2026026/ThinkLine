@@ -29,6 +29,11 @@
       <button id="clear" class="pill update-button" type="button" disabled>清空</button>
       <button id="stop-capture" class="pill" type="button" hidden>停止采集</button>
     </div>
+    <section class="capture-search" role="search" aria-label="搜索已采集原文">
+      <input id="capture-query" type="search" aria-label="搜索已采集原文" placeholder="搜索已采集原文" maxlength="80" autocomplete="off" spellcheck="false" aria-controls="capture-results">
+      <p id="capture-search-status" role="status"></p>
+      <ol id="capture-results" class="capture-results" aria-label="原文搜索结果" hidden></ol>
+    </section>
     <nav class="category-nav" id="category-nav" aria-label="语义分类" hidden></nav>
     <div class="legend" id="legend" aria-label="标记说明" hidden>
       <span><span class="light light-retained"></span>保留</span>

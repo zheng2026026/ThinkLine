@@ -36,7 +36,8 @@ function statementEvidence(raw, messages, permitted, warn) {
     const at = exact && text.indexOf(exact);
     if (typeof targets !== "string" || targets.length > 48 || !source?.id?.startsWith("message:") ||
         !["user", "assistant"].includes(source.role) || (permitted && !permitted.has(index)) || !meaningful(exact) ||
-        Array.from(quote).length > 100 || at < 0 || at !== text.lastIndexOf(exact) || !source.text.includes(quote)) {
+        Array.from(quote).length > 100 || at < 0 || at !== text.lastIndexOf(exact) || !source.text.includes(quote) ||
+        (source.segmentText !== undefined && !source.segmentText.includes(quote))) {
       ignored = true;
       continue;
     }
@@ -64,7 +65,7 @@ function sourceRefs(raw, messages, permitted, warn) {
     const index = parts ? Number(parts[1]) - 1 : -1;
     const source = messages[index];
     if (!source?.id || (permitted && !permitted.has(index))) throw validationError("source_invalid", "sources", "source_outside_segment");
-    const text = normalized(source.text);
+    const text = normalized(source.segmentText ?? source.text);
     if (!text) throw validationError("source_invalid", "sources", "source_empty");
     const selected = normalized(ref?.quote) || normalized(ref?.hint);
     const start = selected ? text.indexOf(selected) : 0;

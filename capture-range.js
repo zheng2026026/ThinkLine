@@ -4,6 +4,12 @@
   const maxSteps = 180;
   const maxTime = 55000;
   const maxBytes = 3500000;
+  const adaptiveWaiting = true;
+  const normal = { ratio: 0.6, min: 80, quiet: 55 };
+  const steady = { ratio: 0.75, min: 55, quiet: 45 };
+  const fast = { ratio: 0.90, min: 34, quiet: 32 };
+  const virtualSteady = { ratio: 0.90, min: 34, quiet: 32 };
+  const cautious = { ratio: 0.6, min: 150, quiet: 55 };
   const hasBody = item => Boolean(item?.text || item?.annotation.length);
   const visibleStop = '[data-testid="stop-button"]';
   const viewOf = host => host === document.scrollingElement ? { top: 0, bottom: innerHeight } : host.getBoundingClientRect();
@@ -26,11 +32,12 @@
       const rect = element.getBoundingClientRect();
       return rect.height > 0 && rect.bottom > Math.max(0, bounds.top) + 1 && rect.top < Math.min(innerHeight, bounds.bottom) - 1;
     });
-    return { entries, visible, host };
+    const height = bounds ? Math.max(0, Math.min(innerHeight, bounds.bottom) - Math.max(0, bounds.top)) : 0;
+    return { entries, visible, host, height };
   }
 
-  function inspect(scope) {
-    const { entries, visible, host } = viewport(scope);
+  function inspect(scope, view = viewport(scope)) {
+    const { entries, visible, host } = view;
     const chosen = visible.filter(hasBody).sort((a, b) =>
       a.element.getBoundingClientRect().top - b.element.getBoundingClientRect().top)[0];
     if (!chosen) return undefined;
@@ -48,28 +55,79 @@
     return { current: host.scrollTop, end: reverse ? 0 : Math.max(0, host.scrollHeight - host.clientHeight) };
   }
 
-  function waitForWindow(root, signal, min = 95, max = 370) {
+  function waitForWindow(root, signal, min = 95, max = 370, quietMs = 55, requirePaint = false) {
     return new Promise(resolve => {
-      if (signal.aborted) return resolve();
+      if (signal.aborted) return resolve(false);
       const start = performance.now();
+      let lastChange = start;
       let quiet;
-      const observer = new MutationObserver(schedule);
-      const timer = setTimeout(finish, max);
+      let frame;
+      let painted = !requirePaint;
+      const observer = new MutationObserver(() => {
+        lastChange = performance.now();
+        schedule();
+      });
+      const timer = setTimeout(() => finish(false), max);
       observer.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
-      signal.addEventListener("abort", finish, { once: true });
+      signal.addEventListener("abort", abort, { once: true });
+      if (requirePaint) frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => { painted = true; schedule(); });
+      });
       schedule();
       function schedule() {
         clearTimeout(quiet);
-        quiet = setTimeout(finish, Math.max(55, min - (performance.now() - start)));
+        const remaining = Math.max(0, min - (performance.now() - start), quietMs - (performance.now() - lastChange));
+        quiet = setTimeout(() => { if (painted) finish(true); }, remaining);
       }
-      function finish() {
+      function abort() { finish(false); }
+      function finish(settled) {
         clearTimeout(quiet);
         clearTimeout(timer);
+        if (frame !== undefined) cancelAnimationFrame(frame);
         observer.disconnect();
-        signal.removeEventListener("abort", finish);
-        resolve();
+        signal.removeEventListener("abort", abort);
+        resolve(settled);
       }
     });
+  }
+
+  function windowEvidence(previous, next, tailId) {
+    const before = new Map(previous.visible.filter(item => item.id).map(item => [item.id, item]));
+    const ids = new Set();
+    let overlap = 0;
+    let previousRow;
+    let ordered = true;
+    let ready = next.visible.length > 0;
+    let virtual = false;
+    for (const row of next.visible) {
+      virtual ||= Boolean(row.element.closest(dom.virtualTurn) || row.element.style.position === "absolute");
+      if (!row.id || ids.has(row.id) || row.pending || ["streaming", "incomplete"].includes(row.replyStatus)) ready = false;
+      ids.add(row.id);
+      if (previousRow) {
+        if (numbered(previousRow) && numbered(row)) {
+          if (row.index !== previousRow.index + 1) ready = false;
+        } else {
+          ordered = false;
+        }
+      }
+      const old = before.get(row.id);
+      if (old) {
+        if (old.element !== row.element || old.role !== row.role || old.index !== row.index ||
+            old.text !== row.text || old.pending !== row.pending) ready = false;
+        else overlap++;
+      }
+      previousRow = row;
+    }
+    // With no authoritative ordinal, require two unchanged overlapping messages.
+    return { virtual, continuous: ready && ids.has(tailId) && overlap >= (ordered ? 1 : 2) };
+  }
+
+  function shortVirtualWindow(view) {
+    const last = view.visible.at(-1)?.element;
+    if (!last) return true;
+    const shell = last.closest(dom.virtualTurn) || last;
+    const bottom = Math.min(innerHeight, viewOf(view.host).bottom);
+    return bottom - shell.getBoundingClientRect().bottom > view.height / 3;
   }
 
   function latestEvidence(scope, view, row) {
@@ -108,6 +166,9 @@
     let count = 0;
     let bytes = 0;
     let stalled = 0;
+    let stableSteps = 0;
+    let stableVirtual = false;
+    let slowSteps = 0;
     let stop;
     let joinAt;
     const encoder = new TextEncoder();
@@ -211,6 +272,11 @@
       let prev;
       const messages = [];
       const count = declaredCount(scope, rows.values());
+      const selectedEnd = stop === "selected-end";
+      const end = selectedEnd ? ordered.findLastIndex(id => {
+        const item = rows.get(id);
+        return hasBody(item) && !item.pending && !item.loading && !["streaming", "incomplete"].includes(item.replyStatus);
+      }) + 1 : ordered.length;
       const tailRow = rows.get(ordered.at(-1));
       const nextVisible = view.visible.find(item => numbered(item) && numbered(tailRow) && item.index > tailRow.index);
       let missingOrdinal = Boolean(count && numbered(tailRow) && (
@@ -219,7 +285,8 @@
           Math.abs(position(host).end - host.scrollTop) <= 3)));
       let missingBody = false;
       let gapBefore = false;
-      for (const id of ordered) {
+      for (let i = 0; i < end; i++) {
+        const id = ordered[i];
         const item = rows.get(id);
         if (!hasBody(item)) {
           if (id.startsWith("message:") || (count && numbered(item)) || item.loading) missingBody = gapBefore = true;
@@ -236,9 +303,10 @@
       }
       const missing = missingBody || missingOrdinal;
       const tail = messages.at(-1);
-      const upper = (supplement ? (verified ? { ...target, exact: true } : target) : declaredTarget() ?? target) ??
-        (tail?.id.startsWith("message:") ? { id: tail.id, index: tail.index, exact: verified } : undefined);
-      const bounded = !supplement || atTarget(tail) || numbered(target);
+      const observedEnd = tail?.id.startsWith("message:") ? { id: tail.id, index: tail.index, exact: selectedEnd || verified } : undefined;
+      const upper = selectedEnd ? observedEnd :
+        (supplement ? (verified ? { ...target, exact: true } : target) : declaredTarget() ?? target) ?? observedEnd;
+      const bounded = selectedEnd ? Boolean(upper) : !supplement || atTarget(tail) || numbered(target);
       const complete = !missing && !unlinked && verified && !stop && bounded;
       const range = { start, target: upper, verified: complete, bounded, stable: !unlinked && !missing,
         coverage: complete ? "complete" : missing ? "gap" : "unknown",
@@ -305,7 +373,7 @@
       }
       if (!joinAt) { stop ||= signal.reason || "checkpoint"; return result(); }
     } else {
-      const fresh = inspect(scope);
+      const fresh = inspect(scope, view);
       const same = fresh && fresh.first.role === selection.first.role && fresh.first.text === selection.first.text &&
         (selection.first.id ? fresh.first.id === selection.first.id : fresh.first.element === selection.first.element);
       if (!same) { stop = "start-changed"; return result(); }
@@ -338,15 +406,75 @@
         if (!verified) stop = "latest-unverified";
         break;
       }
-      const step = Math.max(12, Math.floor(Math.min(host.clientHeight, innerHeight) * 0.6));
-      host.scrollTo({ top: Math.min(end, current + step), behavior: "instant" });
+      const previous = view;
+      const tailId = ordered.at(-1);
+      const sequential = previous.visible.every(numbered);
+      const height = Math.min(host.clientHeight, innerHeight);
+      let virtualStep;
+      let mode = slowSteps ? cautious : stableSteps >= 5 && sequential ? fast : stableSteps >= 2 ? steady : normal;
+      if (stableVirtual && !slowSteps) {
+        const overlapEdge = previous.visible.at(sequential ? -1 : -2)?.element.getBoundingClientRect().bottom ?? 0;
+        const surface = Math.min(height, previous.height);
+        const room = Math.floor(overlapEdge - Math.max(0, viewOf(host).top) - 4);
+        const bounded = Math.min(Math.floor(surface * virtualSteady.ratio), room);
+        mode = stableSteps >= 3 && bounded >= surface * steady.ratio ? virtualSteady : normal;
+        if (mode === virtualSteady) virtualStep = bounded;
+      }
+      const expanded = mode.ratio > normal.ratio;
+      const visibleHeight = expanded ? Math.min(height, previous.height) : height;
+      const step = Math.max(12, virtualStep ?? Math.floor(visibleHeight * mode.ratio));
+      const goal = Math.min(end, current + step);
+      host.scrollTo({ top: goal, behavior: "instant" });
       steps++;
-      await waitForWindow(scope.root, signal);
+      const settled = adaptiveWaiting ?
+        await waitForWindow(scope.root, signal, mode.min, 370, mode.quiet, expanded) :
+        await waitForWindow(scope.root, signal);
       if (signal.aborted || !active()) break;
       view = viewport(scope);
       if (view.host !== host || !host.isConnected) { stop = "layout"; break; }
+      let evidence = windowEvidence(previous, view, tailId);
+      const geometryStable = () => Math.abs(position(host).end - end) <= 3 &&
+        Math.abs(host.scrollTop - goal) <= 3 && Math.abs(view.height - previous.height) <= 1;
+      const missingFrontier = () => (stableVirtual || evidence.virtual) && position(host).end > host.scrollTop + 3 &&
+        shortVirtualWindow(view);
+      let recovered = false;
+      // Do not merge a fast window until its overlap, render and geometry are checked.
+      if (missingFrontier() || (expanded && (!settled || !evidence.continuous || evidence.virtual !== stableVirtual || !geometryStable()))) {
+        recovered = true;
+        await waitForWindow(scope.root, signal, 220);
+        if (signal.aborted || !active()) break;
+        view = viewport(scope);
+        if (view.host !== host || !host.isConnected) { stop = "layout"; break; }
+        evidence = windowEvidence(previous, view, tailId);
+        // The old coordinate is safe to use only when the scroll range and viewport still agree.
+        if ((missingFrontier() || (expanded && (!evidence.continuous || evidence.virtual !== stableVirtual || !geometryStable()))) &&
+            steps + 1 < maxSteps &&
+            performance.now() < deadline && Math.abs(position(host).end - end) <= 3 &&
+            Math.abs(view.height - previous.height) <= 1) {
+          host.scrollTo({ top: current, behavior: "instant" });
+          steps++;
+          await waitForWindow(scope.root, signal, 150);
+          if (signal.aborted || !active()) break;
+          view = viewport(scope);
+          if (view.host !== host || !host.isConnected) { stop = "layout"; break; }
+          // Prove the old edge is back before another forward step.
+          if (!view.visible.some(row => row.id === tailId && hasBody(row)) || Math.abs(host.scrollTop - current) > 3) {
+            stop = "gap";
+            break;
+          }
+          const smaller = Math.max(12, Math.floor(height * 0.45));
+          host.scrollTo({ top: Math.min(end, current + smaller), behavior: "instant" });
+          steps++;
+          await waitForWindow(scope.root, signal, 220);
+          if (signal.aborted || !active()) break;
+          view = viewport(scope);
+          if (view.host !== host || !host.isConnected) { stop = "layout"; break; }
+          evidence = windowEvidence(previous, view, tailId);
+        }
+      }
       let joined = merge(sample(view.visible));
       if (joined === undefined) {
+        recovered = true;
         await waitForWindow(scope.root, signal, 220);
         if (signal.aborted || !active()) break;
         view = viewport(scope);
@@ -354,6 +482,14 @@
         joined = merge(sample(view.visible));
         if (joined === undefined) { stop = "gap"; break; }
       }
+      if (joined && settled && evidence.continuous && geometryStable() && !recovered) {
+        stableSteps = evidence.virtual === stableVirtual ? stableSteps + 1 : 1;
+        slowSteps = Math.max(0, slowSteps - 1);
+      } else {
+        stableSteps = 0;
+        slowSteps = recovered || !settled ? 2 : Math.max(0, slowSteps - 1);
+      }
+      stableVirtual = evidence.virtual;
       stalled = host.scrollTop <= current + 2 && !joined ? stalled + 1 : 0;
       if (stalled >= 3) stop = "stalled";
     }

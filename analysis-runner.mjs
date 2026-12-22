@@ -216,10 +216,15 @@ export async function analyze(config, messages, plan, {
     const warn = problem => {
       if (validationWarnings++ < 32) sendProgress({ phase: "validation-warning", segment, ...problem });
     };
-    const parser = operations ? operationStream(messages, job, plan, append, warn, {
+    const sourceMessages = job.fragment ? messages.slice() : messages;
+    if (job.fragment) {
+      const { index, text } = job.fragment;
+      sourceMessages[index] = { ...sourceMessages[index], segmentText: text };
+    }
+    const parser = operations ? operationStream(sourceMessages, job, plan, append, warn, {
       mayRequestContext: label === "incremental",
     }) :
-      cardStream(append, messages, allowed, warn, topicNames);
+      cardStream(append, sourceMessages, allowed, warn, topicNames);
     const payload = replacing ? recoveryJob(job, entry.failure) : job;
     try {
       const parsed = await withStream(config, payload, { signal, request, parser,

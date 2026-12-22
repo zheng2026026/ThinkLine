@@ -27,6 +27,20 @@ button, input, select { font: inherit; }
 :focus-visible { outline: 2px solid #365e51; outline-offset: 3px; }
 .category-nav { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; padding: 3px 2px 4px; }
 .update-row + .category-nav { padding-top: 10px; }
+.capture-search { margin: 9px 0 6px; }
+.capture-search input { margin: 0; border-radius: 12px; padding: 6px 10px; }
+#capture-search-status { margin: 4px 0; font-size: 11px; color: var(--muted); }
+#capture-search-status:empty { display: none; }
+.capture-results { max-height: min(220px, 35vh); overflow-y: auto; list-style: none; padding: 0; margin: 0;
+  border: 1px solid var(--line); border-radius: 10px; }
+.capture-results li + li { border-top: 1px solid var(--line); }
+.capture-results button { width: 100%; display: block; padding: 6px 9px; border: 0; background: transparent;
+  color: inherit; text-align: left; font-size: 12px; overflow-wrap: anywhere; cursor: pointer; }
+.capture-results button:hover:not(:disabled), .capture-results button:focus-visible { background: #eef3f0; }
+.capture-results button:focus-visible { outline-offset: -2px; }
+.capture-results button:disabled { cursor: default; }
+.capture-results mark { background: #f5e9ab; color: inherit; }
+.search-role { margin-inline-end: 6px; color: var(--muted); font-size: 11px; }
 .export-control { position: relative; }
 .export-formats { position: absolute; z-index: 1; inset: calc(100% + 5px) 0 auto auto; display: grid; min-width: 136px; padding: 4px; border: 1px solid var(--line); border-radius: 12px; background: #fdfdfd; box-shadow: 0 5px 16px #28393416; }
 .export-formats button { padding: 6px 9px; text-align: left; font-size: 12px; background: none; border: 0; border-radius: 7px; color: inherit; cursor: pointer; }

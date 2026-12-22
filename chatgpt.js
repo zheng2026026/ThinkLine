@@ -132,8 +132,8 @@
         })();
         return;
       }
-      if (message.type === "cancel-capture") {
-        if (collection?.id === message.request) collection.controller.abort("user");
+      if (message.type === "finish-capture") {
+        if (collection?.id === message.request) collection.controller.abort("selected-end");
         return;
       }
       if (!["preview", "capture", "update", "supplement"].includes(message.type) || collection) return;

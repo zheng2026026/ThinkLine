@@ -3,11 +3,27 @@ import { estimatePrompt, estimateTokens } from "./ai-config.mjs";
 import { analysisInstructions, incrementalInstructions, chunkInstructions, sharedTopicInstructions } from "./analysis-prompt.mjs";
 
 const maxBytes = 400000;
+const maxChunks = 32;
 const encoder = new TextEncoder();
 const alias = index => `m${index + 1}`;
 const json = content => ({ role: "user", content: JSON.stringify(content) });
 const sequence = (start, end) => Array.from({ length: end - start }, (_, i) => start + i);
 const sourceIndex = id => Number(/^m([1-9]\d*)$/.exec(id)?.[1]) - 1;
+
+function unicodeBoundary(text, offset) {
+  const code = text.charCodeAt(offset);
+  return code >= 0xdc00 && code <= 0xdfff ? offset - 1 : offset;
+}
+
+function naturalBoundary(text, start, end) {
+  if (end === text.length) return end;
+  const floor = Math.max(start + Math.ceil((end - start) * 0.8), end - 1000);
+  for (const separator of ["\n\n", "\n", " "]) {
+    const index = text.lastIndexOf(separator, end - separator.length);
+    if (index >= floor) return index + separator.length;
+  }
+  return end;
+}
 
 function turnStart(messages, index) {
   while (index > 0 && messages[index]?.role !== "user") index--;
@@ -96,8 +112,9 @@ export function analysisPlan(messages, currentHashes, previous, { inputBudget = 
   const tokenSum = [0];
   for (const cost of rowCosts) tokenSum.push(tokenSum.at(-1) + cost);
 
-  function request(indices, instructions, context, outputTokens) {
-    const prompt = [{ role: "system", content: instructions }, json(indices.map(index => rows[index]))];
+  function request(indices, instructions, context, outputTokens, fragment) {
+    const prompt = [{ role: "system", content: instructions }, json(indices.map(index =>
+      index === fragment?.index ? { ...rows[index], text: fragment.text } : rows[index]))];
     if (context) prompt.push(json(context));
     const estimated = estimatePrompt(prompt);
     return { prompt, indices, estimated, maxOutputTokens: outputTokens, bytes: encoder.encode(JSON.stringify(prompt)).length };
@@ -147,6 +164,65 @@ export function analysisPlan(messages, currentHashes, previous, { inputBudget = 
   const chunks = [];
   const instructions = analysisInstructions + chunkInstructions;
   const available = Math.max(1, inputBudget - estimateTokens(instructions) - 180);
+  const fragmentInstructions = instructions +
+    "\nsourceFragment 指明本段负责的消息和片段序号。同一 m 编号的不同片段属于同一条原消息。保留可能连续的任务，仅引用本段可见的正文，不把片段边界当成新轮次。";
+  const fitsFragment = job => fits(job) &&
+    job.estimated <= inputBudget - Math.min(250, Math.floor(inputBudget * 0.06)) && job.bytes <= maxBytes - 1000;
+
+  function appendChunk(job, ownedStart) {
+    if (chunks.length >= maxChunks) throw new ModelError("chunk_count_limit");
+    chunks.push({ ...job, ownedStart });
+  }
+
+  function splitOversizedTurn(from, to) {
+    const question = rows[from].role === "user" && rowCosts[from] <= Math.min(900, inputBudget / 14) ? from : undefined;
+    for (let index = from; index < to; index++) {
+      const text = rows[index].text;
+      let offset = 0;
+      let part = 1;
+      const context = question !== undefined && index !== question ? [question, index] : [index];
+      const make = (end, indices) => {
+        const fragment = { index, text: text.slice(offset, end) };
+        const job = request(indices, fragmentInstructions, {
+          ownedMessages: [alias(index), alias(index)],
+          sourceFragment: { message: alias(index), part, continues: end < text.length },
+        }, 1800, fragment);
+        return { ...job, fragment };
+      };
+      do {
+        if (chunks.length >= maxChunks) throw new ModelError("chunk_count_limit");
+        // Bound temporary requests even when the source is a multi-megabyte message.
+        const ceiling = unicodeBoundary(text, Math.min(text.length, offset + Math.min(maxBytes, inputBudget * 4 + 1000)));
+        let end = ceiling;
+        let job = make(end, context);
+        if (!fitsFragment(job)) {
+          function bestEnd(indices) {
+            let best = offset;
+            let low = offset + 1;
+            let high = ceiling;
+            while (low <= high) {
+              const mid = Math.floor((low + high) / 2);
+              const boundary = unicodeBoundary(text, mid);
+              if (fitsFragment(make(boundary, indices))) { best = boundary; low = mid + 1; }
+              else high = mid - 1;
+            }
+            return best;
+          }
+          let indices = context;
+          let best = bestEnd(indices);
+          if (best <= offset && context.length > 1) { indices = [index]; best = bestEnd(indices); }
+          if (best <= offset) throw new ModelError("chunk_limit");
+          end = naturalBoundary(text, offset, best);
+          job = make(end, indices);
+          if (!fitsFragment(job)) { end = best; job = make(end, indices); }
+        }
+        appendChunk(job, index);
+        offset = end;
+        part++;
+      } while (offset < text.length);
+    }
+  }
+
   for (let i = 0; i < boundaries.length - 1;) {
     let left = i;
     if (i > 0 && tokenSum[boundaries[i]] - tokenSum[boundaries[i - 1]] <= available / 2 &&
@@ -160,8 +236,8 @@ export function analysisPlan(messages, currentHashes, previous, { inputBudget = 
     let job = make();
     while (!fits(job) && right > i + 1) { right--; job = make(); }
     if (!fits(job) && left < i) { left = i; job = make(); }
-    if (!fits(job) || chunks.length >= 32) throw new ModelError("chunk_limit");
-    chunks.push({ ...job, ownedStart: boundaries[i] });
+    if (!fits(job)) splitOversizedTurn(boundaries[i], boundaries[right]);
+    else appendChunk(job, boundaries[i]);
     i = right;
   }
   return { route: "chunks", chunks, previous: prior, prefix: start, inputBudget };

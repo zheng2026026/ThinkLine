@@ -1,6 +1,7 @@
 import { modelMessage, parseBase } from "./ai-config.mjs";
 import { cardFingerprint, messageFingerprints } from "./cards.mjs";
 import { createTimeline } from "./timeline.mjs";
+import { createCaptureSearch } from "./capture-search.mjs";
 import { analysisPlan, reusableAnalysis } from "./analysis-plan.mjs";
 import { startAnalysis, clearAnalysisProgress, loadAnalysisProgress } from "./analysis-host.mjs";
 import { scopeKey, rangeKey, guardKey, readTimeline, completeTimeline, storedCoverage, timelineGuard,
@@ -11,6 +12,8 @@ const readButton = byId("read");
 const clearButton = byId("clear");
 const stopCapture = byId("stop-capture");
 const timeline = createTimeline(byId("category-nav"), byId("timeline"), byId("legend"), { onSource: locateSource });
+const captureSearch = createCaptureSearch({ input: byId("capture-query"), summary: byId("capture-search-status"),
+  results: byId("capture-results"), onSource: locateSource });
 const exportButton = byId("export");
 const exportFormats = byId("export-formats");
 const footer = byId("timeline-status");
@@ -56,21 +59,29 @@ const pendingAnalyses = new Map();
 const volatileRanges = new Map();
 let locationNotice;
 const locationFailure = "暂时无法定位原文，请重试";
+const locatingStatus = "正在定位…";
 const pageScripts = ["dom-reader.js", "capture-range.js", "source-navigation.js", "chatgpt.js"];
 
 function locateSource(source, { additional, color } = {}) {
-  if (busy || clearing) return status("正在读取或整理对话，请稍后定位原文。");
+  if (clearing || (busy && !modelJob)) return status("正在读取对话，请稍后定位原文。");
   const request = ++locationId;
   clearTimeout(locationNotice);
   if (!source || !page || !scope) return finishLocation({ request, reason: "source-unavailable" });
-  status("正在定位…");
+  status(locatingStatus);
   try { page.postMessage({ type: "locate", request, key: scope.key, branch: scope.branch, account: scope.account, source, additional, color }); }
   catch { finishLocation({ request, reason: "disconnected" }); }
 }
 
 function finishLocation({ request, found, reason }) {
-  if (request !== locationId || busy) return;
-  if (found || reason === "cancelled") return status("");
+  if (retryLocation?.request === request) {
+    retryLocation = undefined;
+    return;
+  }
+  if (request !== locationId || clearing || activeCapture !== undefined) return;
+  if (found || reason === "cancelled") {
+    if (byId("status").textContent === locatingStatus) status("");
+    return;
+  }
   console.debug("Think Line source location unavailable", { reason });
   status(locationFailure, true);
   locationNotice = setTimeout(() => {
@@ -190,7 +201,7 @@ function showConfig(value) {
 
 function syncControls() {
   syncExport();
-  clearButton.disabled = busy || clearing || !scope || !timeline.hasCards;
+  clearButton.disabled = busy || clearing || !scope || (!timeline.hasCards && !captureSearch.hasMessages);
   const canRetry = scope && failedTask && scopeKey(scope) === scopeKey(failedTask.input) &&
     failedTask.revision === config?.revision;
   retryButton.hidden = !retrying && !canRetry;
@@ -285,6 +296,7 @@ function locateRetryStart(input, proof) {
 }
 const stops = {
   user: "已停止采集。", gap: "相邻窗口无法核对，可能有缺口。", budget: "已达到采集预算。",
+  "selected-end": "停止前还没有采集到完整消息，请重新读取。",
   stalled: "页面滚动停滞。", size: "已达到单次采集大小限制。", layout: "页面结构已变化。",
   "latest-unverified": "未能确认已读到最新消息。", "scope-changed": "会话或分支已切换。",
   "start-changed": "当前视口已变化，请重新选择起点。",
@@ -308,7 +320,7 @@ function retainCapture(job, data) {
   const messages = base ? [...base.messages.slice(0, join), ...data.messages] : data.messages;
   const ids = new Set(messages.map(item => item.id));
   const range = { ...data.range };
-  if (job.supplement) {
+  if (job.supplement && range.stop !== "selected-end") {
     range.supplemented = true;
     if (!range.verified && job.supplement.messages) {
       const previous = job.supplement.messages;
@@ -316,7 +328,7 @@ function retainCapture(job, data) {
       if (previous.some(row => byId.get(row.id)?.text !== row.text) || byId.size <= previous.length) return undefined;
     }
   }
-  if (base && !range.verified) {
+  if (base && !range.verified && range.stop !== "selected-end") {
     const tail = base.messages.findIndex(row => row.id === data.messages.at(-1).id);
     if (tail >= join) messages.push(...base.messages.slice(tail + 1).filter(row => !ids.has(row.id)));
   }
@@ -367,6 +379,7 @@ function resetJob() {
 function invalidate(message, clearCards) {
   ++epoch;
   ++locationId;
+  captureSearch.reset();
   snapshot = undefined;
   failedTask = undefined;
   incompleteScope = !clearCards && scope && lastSaved?.range.coverage === "gap" ? scopeKey(scope) : undefined;
@@ -393,11 +406,13 @@ function selectScope(message, force = false) {
   const prior = scope;
   if (message.mismatch) {
     scope = undefined;
+    captureSearch.reset();
     return;
   }
   scope = message;
   const key = scopeKey(message);
   if (!force && prior && scopeKey(prior) === key && prior.branchObserved === message.branchObserved) return;
+  captureSearch.reset();
   incompleteScope = undefined;
   lastSaved = undefined;
   failedDraft = undefined;
@@ -411,6 +426,10 @@ function selectScope(message, force = false) {
     const [value, record] = await Promise.all([loadRange(message), readTimeline(key)]);
     const current = () => scope && scopeKey(scope) === key && epoch === token && !busy && !clearing;
     if (!current()) return;
+    if (value?.messages.length) {
+      captureSearch.replace(value.messages);
+      syncControls();
+    }
     const cached = record?.latest;
     if (cached?.document && !timeline.hasCards) {
       lastSaved = cached;
@@ -569,6 +588,11 @@ async function receiveCapture(message, connection) {
     job.target = message.target;
     job.joinAt = message.joinAt;
     for (const row of message.patch) job.rows.set(row.id, row);
+    if (foreground && message.patch.length) {
+      if (!job.searchStarted) captureSearch.replace(job.base?.messages ?? []);
+      job.searchStarted = true;
+      captureSearch.append(message.patch);
+    }
     return;
   }
   captureJobs.delete(id);
@@ -592,7 +616,8 @@ async function receiveCapture(message, connection) {
     footerStatus();
     return status(stops.user + previousNote());
   }
-  if (foreground && message.type === "done" && job.supplement?.bodyHashes && !message.range.verified) {
+  if (foreground && message.type === "done" && job.supplement?.bodyHashes &&
+      !message.range.verified && message.range.stop !== "selected-end") {
     const known = new Set(await bodyFingerprints(message.messages));
     if (token !== epoch || page !== connection) return;
     const savedHashes = job.supplement.bodyHashes;
@@ -615,6 +640,7 @@ async function receiveCapture(message, connection) {
     return status((message.reason || explanation) + (job.supplement ? "" : previousNote()), true);
   }
   const input = { ...message, ...saved, limited: !saved.range.verified, reason: "" };
+  captureSearch.replace(saved.messages);
   console.debug("Think Line selected capture", { count: input.messages.length, elapsed: message.elapsed,
     first: input.messages[0].index, last: input.messages.at(-1).index, verified: input.range.verified,
     scans: message.scans, steps: message.steps, duplicates: message.duplicates,
@@ -717,7 +743,7 @@ retryButton.addEventListener("click", () => {
   void finishRead(task.input, task);
 });
 clearButton.addEventListener("click", async () => {
-  if (!scope || busy || clearing || !timeline.hasCards) return;
+  if (!scope || busy || clearing || (!timeline.hasCards && !captureSearch.hasMessages)) return;
   const current = scope;
   const key = scopeKey(current);
   const token = ++epoch;
@@ -736,6 +762,7 @@ clearButton.addEventListener("click", async () => {
     if (!outcome.ok) throw new Error(outcome.reason);
     volatileRanges.delete(rangeKey(current));
     if (sameScope()) {
+      captureSearch.reset();
       timeline.render(undefined, true);
       lastSaved = failedDraft = visibleDraft = undefined;
       failedTask = undefined;
@@ -765,7 +792,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 stopCapture.addEventListener("click", () => {
   if (activeCapture === undefined || !page) return;
   stopCapture.disabled = true;
-  page.postMessage({ type: "cancel-capture", request: activeCapture });
+  page.postMessage({ type: "finish-capture", request: activeCapture });
 });
 
 function confirmPage(recovery) {
@@ -926,7 +953,7 @@ async function generateAnalysis(recovery) {
   visibleDraft = undefined;
   resetJob();
   status(committed.ok ? (input.limited ? "" : readyStatus(result.value)) : "未能保存本次思路，已保留在当前侧栏。", !committed.ok);
-  footerStatus(input.limited ? "" : "已完成本次思路整理");
+  footerStatus(input.range.stop === "selected-end" ? "已整理至手动选定的尾部" : input.limited ? "" : "已完成本次思路整理");
   console.debug("Think Line all cards rendered", Math.round(performance.now() - started));
 }
 
